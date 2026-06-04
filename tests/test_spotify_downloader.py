@@ -1059,6 +1059,159 @@ class TestParallelDownloads:
         assert emitted_values[-1] == 100
 
 
+class TestDownloadQueue:
+    """Tests for the UI-independent link queue backing the queue panel."""
+
+    PLAYLIST = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+    TRACK = "https://open.spotify.com/track/11dFghVXANMlKmJXsNCbNl"
+    ALBUM = "https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3"
+
+    def _queue(self):
+        from Spotify_Downloader import DownloadQueue
+
+        return DownloadQueue()
+
+    def test_add_valid_url_succeeds(self):
+        q = self._queue()
+        added, msg = q.add(self.PLAYLIST)
+        assert added is True
+        assert "playlist" in msg
+        assert len(q) == 1
+
+    def test_add_accepts_track_and_album(self):
+        q = self._queue()
+        assert q.add(self.TRACK)[0] is True
+        assert q.add(self.ALBUM)[0] is True
+        assert len(q) == 2
+
+    def test_add_invalid_url_rejected(self):
+        q = self._queue()
+        added, msg = q.add("not a spotify url")
+        assert added is False
+        assert "Invalid Spotify URL" in msg
+        assert len(q) == 0
+
+    def test_add_empty_rejected(self):
+        q = self._queue()
+        added, msg = q.add("   ")
+        assert added is False
+        assert "enter a Spotify URL" in msg
+
+    def test_add_strips_whitespace(self):
+        q = self._queue()
+        assert q.add(f"  {self.TRACK}  ")[0] is True
+        assert q.items() == [self.TRACK]
+
+    def test_duplicate_rejected(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        added, msg = q.add(self.PLAYLIST)
+        assert added is False
+        assert msg == "Already in queue"
+        assert len(q) == 1
+
+    def test_pop_next_is_fifo(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        q.add(self.TRACK)
+        assert q.pop_next() == self.PLAYLIST
+        assert q.pop_next() == self.TRACK
+        assert q.pop_next() is None
+
+    def test_remove_by_index(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        q.add(self.TRACK)
+        q.remove(0)
+        assert q.items() == [self.TRACK]
+
+    def test_remove_out_of_range_is_noop(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        q.remove(5)
+        q.remove(-1)
+        assert len(q) == 1
+
+    def test_clear_empties_queue(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        q.add(self.TRACK)
+        q.clear()
+        assert len(q) == 0
+
+    def test_items_returns_copy(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        snapshot = q.items()
+        snapshot.append("mutated")
+        assert len(q) == 1
+
+    def test_entries_expose_kind_and_provisional_label(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        (entry,) = q.entries()
+        assert entry.url == self.PLAYLIST
+        assert entry.kind == "playlist"
+        assert entry.resolved is False
+        assert "Loading" in entry.label
+
+    def test_set_resolved_updates_label(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        assert q.set_resolved(self.PLAYLIST, "My Mix · 42 songs") is True
+        (entry,) = q.entries()
+        assert entry.label == "My Mix · 42 songs"
+        assert entry.resolved is True
+
+    def test_set_resolved_unknown_url_returns_false(self):
+        q = self._queue()
+        q.add(self.PLAYLIST)
+        assert q.set_resolved(self.TRACK, "nope") is False
+
+
+class TestParseSpotifyLinks:
+    """Tests for splitting a pasted blob into individual link tokens."""
+
+    PLAYLIST = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+    TRACK = "https://open.spotify.com/track/11dFghVXANMlKmJXsNCbNl"
+    ALBUM = "https://open.spotify.com/album/1DFixLWuPkv3KT3TnV35m3"
+
+    def _parse(self, text):
+        from Spotify_Downloader import parse_spotify_links
+
+        return parse_spotify_links(text)
+
+    def test_single_link(self):
+        assert self._parse(self.PLAYLIST) == [self.PLAYLIST]
+
+    def test_newline_separated(self):
+        text = f"{self.PLAYLIST}\n{self.TRACK}\n{self.ALBUM}"
+        assert self._parse(text) == [self.PLAYLIST, self.TRACK, self.ALBUM]
+
+    def test_comma_separated(self):
+        text = f"{self.PLAYLIST}, {self.TRACK}"
+        assert self._parse(text) == [self.PLAYLIST, self.TRACK]
+
+    def test_tab_and_space_separated(self):
+        text = f"{self.PLAYLIST}\t{self.TRACK} {self.ALBUM}"
+        assert self._parse(text) == [self.PLAYLIST, self.TRACK, self.ALBUM]
+
+    def test_mixed_separators_and_blank_lines(self):
+        text = f"\n{self.PLAYLIST},,\n\n  {self.TRACK}\t\n"
+        assert self._parse(text) == [self.PLAYLIST, self.TRACK]
+
+    def test_empty_returns_empty_list(self):
+        assert self._parse("   \n\t ") == []
+
+    def test_parsed_tokens_feed_the_queue(self):
+        from Spotify_Downloader import DownloadQueue, parse_spotify_links
+
+        q = DownloadQueue()
+        for token in parse_spotify_links(f"{self.PLAYLIST}\n{self.TRACK}"):
+            q.add(token)
+        assert q.items() == [self.PLAYLIST, self.TRACK]
+
+
 class TestMainWindow:
     """Tests for MainWindow class (limited - requires QApplication)."""
 
