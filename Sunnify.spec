@@ -76,6 +76,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ('spotifydown_api.py', '.'),
+        ('spotify_oauth.py', '.'),
         ('Template.py', '.'),
     ] + ffmpeg_datas,
     hiddenimports=[

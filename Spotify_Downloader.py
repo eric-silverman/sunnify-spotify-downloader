@@ -48,14 +48,19 @@ from PyQt5.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 from yt_dlp import YoutubeDL
 
+import spotify_oauth
 from spotifydown_api import (
     ExtractionError,
     NetworkError,
@@ -152,6 +157,11 @@ def load_config() -> dict:
         "download_path": None,
         "format": "mp3",
         "quality": "192",
+        # Spotify OAuth: the Client ID is supplied by the user (free app
+        # registered at developer.spotify.com); the refresh token persists the
+        # login across restarts. No client secret is stored (PKCE flow).
+        "spotify_client_id": None,
+        "spotify_refresh_token": None,
     }
     try:
         with open(_config_path(), encoding="utf-8") as f:
@@ -227,8 +237,13 @@ class DownloadQueue:
     def __init__(self) -> None:
         self._items: list[QueueItem] = []
 
-    def add(self, url: str) -> tuple[bool, str]:
-        """Append a URL. Returns (added, human-readable message)."""
+    def add(self, url: str, label: str | None = None) -> tuple[bool, str]:
+        """Append a URL. Returns (added, human-readable message).
+
+        When `label` is given (e.g. an item added from the Spotify library, whose
+        name we already know), the item is marked resolved with that label and
+        the queue skips the background metadata fetch for it.
+        """
         url = (url or "").strip()
         if not url:
             return False, "Please enter a Spotify URL"
@@ -238,7 +253,11 @@ class DownloadQueue:
             return False, str(exc)
         if any(item.url == url for item in self._items):
             return False, "Already in queue"
-        self._items.append(QueueItem(url, url_type, spotify_id))
+        item = QueueItem(url, url_type, spotify_id)
+        if label:
+            item.label = label
+            item.resolved = True
+        self._items.append(item)
         return True, f"Added {url_type} to queue"
 
     def pop_next(self) -> str | None:
@@ -1022,6 +1041,84 @@ class MetadataResolveThread(QThread):
             self.failed.emit(self.url, f"{kind.capitalize()} · {short}")
 
 
+class SpotifyLoginThread(QThread):
+    """Run the PKCE login off the UI thread: browser → callback → tokens.
+
+    Spawns a loopback server, opens the system browser to Spotify's consent
+    page, waits for the redirect, then exchanges the code for tokens. Emits
+    succeeded(token_dict) or failed(message). The window keeps a reference so
+    the thread isn't garbage-collected mid-flight.
+    """
+
+    succeeded = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, client_id: str, redirect_uri: str = spotify_oauth.DEFAULT_REDIRECT_URI):
+        super().__init__()
+        self.client_id = client_id
+        self.redirect_uri = redirect_uri
+
+    def run(self):
+        verifier = spotify_oauth.generate_code_verifier()
+        challenge = spotify_oauth.code_challenge(verifier)
+        state = spotify_oauth.secrets.token_urlsafe(16)
+        server = spotify_oauth.CallbackServer(self.redirect_uri)
+        try:
+            server.start()
+            url = spotify_oauth.build_authorize_url(
+                self.client_id, self.redirect_uri, challenge, state
+            )
+            webbrowser.open(url)
+            code, returned_state, error = server.wait(timeout=180)
+        except spotify_oauth.OAuthError as exc:
+            self.failed.emit(str(exc))
+            return
+        finally:
+            server.close()
+
+        if error:
+            self.failed.emit(f"Spotify login was denied or cancelled ({error}).")
+            return
+        if not code:
+            self.failed.emit("Spotify login timed out. Please try again.")
+            return
+        if returned_state != state:
+            # Mismatched state means the redirect didn't originate from our
+            # request — refuse it rather than trust a possibly forged code.
+            self.failed.emit("Login failed a security check (state mismatch).")
+            return
+        try:
+            token = spotify_oauth.exchange_code(self.client_id, code, self.redirect_uri, verifier)
+        except spotify_oauth.OAuthError as exc:
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(token)
+
+
+class SpotifyFetchThread(QThread):
+    """Fetch the signed-in user's library (playlists, albums, liked) off-thread."""
+
+    loaded = pyqtSignal(dict)  # {"playlists": [...], "albums": [...], "liked": [...]}
+    failed = pyqtSignal(str)
+
+    def __init__(self, access_token: str):
+        super().__init__()
+        self.access_token = access_token
+
+    def run(self):
+        try:
+            client = spotify_oauth.SpotifyUserClient(self.access_token)
+            self.loaded.emit(
+                {
+                    "playlists": client.get_playlists(),
+                    "albums": client.get_saved_albums(),
+                    "liked": client.get_liked_tracks(),
+                }
+            )
+        except spotify_oauth.OAuthError as exc:
+            self.failed.emit(str(exc))
+
+
 def _fetch_cover_bytes(url: str) -> bytes | None:
     """Download cover image bytes, returning None on any failure."""
     if not url:
@@ -1173,8 +1270,6 @@ class SettingsDialog(QDialog):
         self.resize(620, self.sizeHint().height())
         self._config = dict(config)
 
-        from PyQt5.QtWidgets import QLineEdit
-
         # QLineEdit (read-only) handles arbitrarily long paths cleanly: it
         # elides mid-path with horizontal scroll on focus, rather than
         # truncating and leaving the user guessing. Tooltip always shows the
@@ -1205,10 +1300,28 @@ class SettingsDialog(QDialog):
         self._quality_cb.setCurrentText(f"{current_q} kbps")
         self._on_format_change(self._format_cb.currentText())
 
+        # Spotify Client ID for the optional "Log in with Spotify" feature.
+        # Empty is fine — login is only attempted when the user clicks it.
+        self._client_id_edit = QLineEdit(self._config.get("spotify_client_id") or "")
+        self._client_id_edit.setPlaceholderText("(optional) for 'Log in with Spotify'")
+        self._client_id_edit.setToolTip(
+            "Create a free app at developer.spotify.com, add the redirect URI\n"
+            f"{spotify_oauth.DEFAULT_REDIRECT_URI}\n"
+            "then paste the app's Client ID here. No client secret is needed."
+        )
+        client_id_help = QLabel(
+            "Register a free app at developer.spotify.com → add redirect URI "
+            f"<code>{spotify_oauth.DEFAULT_REDIRECT_URI}</code> → paste its Client ID."
+        )
+        client_id_help.setWordWrap(True)
+        client_id_help.setStyleSheet("color: gray; font-size: 11px;")
+
         form = QFormLayout()
         form.addRow("Download folder:", folder_row)
         form.addRow("Audio format:", self._format_cb)
         form.addRow("Audio quality:", self._quality_cb)
+        form.addRow("Spotify Client ID:", self._client_id_edit)
+        form.addRow("", client_id_help)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
@@ -1252,7 +1365,109 @@ class SettingsDialog(QDialog):
         self._config["download_path"] = self._folder_label.text()
         self._config["format"] = self._format_cb.currentText()
         self._config["quality"] = self._quality_cb.currentText().split()[0]
+        self._config["spotify_client_id"] = self._client_id_edit.text().strip() or None
         return self._config
+
+
+class SpotifyLibraryDialog(QDialog):
+    """Browse the signed-in user's Spotify library and queue items from it.
+
+    Three tabs — Playlists, Albums, Liked Songs. Playlists and albums queue a
+    single URL each (the existing pipeline expands them at download time). Liked
+    Songs has no URL of its own, so it queues each saved track individually.
+    Items already known by name are added with a pre-resolved label so the queue
+    doesn't re-fetch metadata it was just handed.
+    """
+
+    def __init__(self, parent, library: dict, add_callback):
+        super().__init__(parent)
+        self.setWindowTitle("My Spotify")
+        self.setModal(True)
+        self.setMinimumSize(460, 440)
+        self.resize(520, 520)
+        self._add = add_callback
+        self._liked = library.get("liked", [])
+
+        # Each row carries (display text, queue URL, pre-resolved queue label).
+        # "__liked__" is a sentinel URL for the single Liked Songs summary row.
+        playlist_rows = [
+            (
+                f"{p['name']}  —  {p['track_count']} songs",
+                p["url"],
+                f"{p['name']} · {p['track_count']} songs",
+            )
+            for p in library.get("playlists", [])
+        ]
+        album_rows = [
+            (
+                f"{a['name']}  —  {a['track_count']} songs · {a['artists']}",
+                a["url"],
+                f"{a['name']} · {a['track_count']} songs",
+            )
+            for a in library.get("albums", [])
+        ]
+        liked_rows = (
+            [(f"Liked Songs  —  {len(self._liked)} saved songs", "__liked__", "")]
+            if self._liked
+            else []
+        )
+
+        self._tabs = QTabWidget()
+        self._tabs.addTab(self._tab_page(playlist_rows), "Playlists")
+        self._tabs.addTab(self._tab_page(album_rows), "Albums")
+        self._tabs.addTab(self._tab_page(liked_rows), "Liked Songs")
+
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        hint = QLabel("Select an item and click “Add to Queue” (or double-click it).")
+        hint.setStyleSheet("color: gray;")
+        layout.addWidget(hint)
+        layout.addWidget(self._tabs, 1)
+        layout.addWidget(close)
+
+    def _tab_page(self, rows):
+        """Build one tab: a list of rows plus an 'Add to Queue' button."""
+        widget = QListWidget()
+        widget.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        for display, url, label in rows:
+            item = QListWidgetItem(display)
+            item.setData(Qt.UserRole, url)
+            item.setData(Qt.UserRole + 1, label)
+            widget.addItem(item)
+        widget.itemDoubleClicked.connect(self._add_item)
+
+        page = QWidget()
+        col = QVBoxLayout(page)
+        if widget.count() == 0:
+            empty = QLabel("Nothing here yet.")
+            empty.setStyleSheet("color: gray;")
+            col.addWidget(empty)
+        col.addWidget(widget, 1)
+        add_btn = QPushButton("Add to Queue")
+        add_btn.clicked.connect(lambda: self._add_selected(widget))
+        col.addWidget(add_btn)
+        return page
+
+    def _add_selected(self, list_widget):
+        selected = list_widget.selectedItems()
+        if not selected:
+            self.parent().statusMsg.setText("Select an item first")
+            return
+        for item in selected:
+            self._add_item(item)
+
+    def _add_item(self, item):
+        url = item.data(Qt.UserRole)
+        if url == "__liked__":
+            self._add_liked_songs()
+            return
+        self._add(url, item.data(Qt.UserRole + 1))
+
+    def _add_liked_songs(self):
+        added = sum(1 for track in self._liked if self._add(track["url"], track["label"]))
+        self.parent().statusMsg.setText(f"Added {added} liked song(s) to queue")
 
 
 # Main Window
@@ -1342,6 +1557,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # through the queue (and doubles as Stop while running).
         self.DownloadBtn.setGeometry(228, 96, 72, 28)
         self.DownloadBtn.setToolTip("Start downloading everything in the queue")
+
+        # "Spotify" opens the user's library (logging in first if needed) so they
+        # can add playlists/albums/liked songs to the queue without copy-pasting
+        # URLs. Spotify-green to read as the account action.
+        self.SpotifyBtn = QPushButton("Spotify", self.frame)
+        self.SpotifyBtn.setGeometry(20, 96, 122, 28)
+        self.SpotifyBtn.setFont(QFont("Arial", 10, QFont.Bold))
+        self.SpotifyBtn.setToolTip(
+            "Log in and browse your Spotify playlists, albums, and liked songs"
+        )
+        self.SpotifyBtn.clicked.connect(self.open_spotify_library)
+        self.SpotifyBtn.setStyleSheet(
+            "QPushButton {"
+            "  background-color: rgba(30, 215, 96, 210);"
+            "  color: white;"
+            "  border-radius: 5px;"
+            "  font-weight: bold;"
+            "}"
+            "QPushButton:hover { background-color: rgba(30, 215, 96, 255); }"
+            "QPushButton:pressed {"
+            "  padding-left: 1px;"
+            "  padding-top: 1px;"
+            "  background-color: rgba(20, 180, 80, 255);"
+            "}"
+        )
 
         # --- Queue list, directly under the paste section ---
         self.QueueHeader = QLabel("Download Queue", self.frame)
@@ -1456,6 +1696,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     "download_path": self.download_path,
                     "format": new.get("format", "mp3"),
                     "quality": new.get("quality", "192"),
+                    "spotify_client_id": new.get("spotify_client_id"),
                 }
             )
             save_config(self._config)
@@ -1470,6 +1711,116 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         until they're ready.
         """
         self._enqueue_current()
+
+    def _add_url_to_queue(self, url, label=None) -> bool:
+        """Add a single URL (from the Spotify library) to the queue.
+
+        Used as the SpotifyLibraryDialog callback. `label` is the name we
+        already know, so the queue shows it immediately and skips re-fetching
+        metadata. Returns whether it was actually added (False = dup/invalid).
+        """
+        added, message = self._queue.add(url, label=label)
+        if added:
+            self._refresh_queue_widget()
+        else:
+            self.statusMsg.setText(message)
+        return added
+
+    # --- Spotify login + library --------------------------------------
+
+    def open_spotify_library(self):
+        """Spotify button: ensure we're logged in, then show the library dialog."""
+        client_id = self._config.get("spotify_client_id")
+        if not client_id:
+            QMessageBox.information(
+                self,
+                "Spotify Client ID needed",
+                "To log in with Spotify, open Settings (gear icon) and paste a "
+                "Client ID.\n\nCreate a free app at developer.spotify.com, add the "
+                f"redirect URI:\n{spotify_oauth.DEFAULT_REDIRECT_URI}\n\nthen copy "
+                "its Client ID into Settings. No client secret is required.",
+            )
+            return
+
+        refresh_token = self._config.get("spotify_refresh_token")
+        if refresh_token:
+            # Already linked: refresh the access token and go straight to library.
+            self.statusMsg.setText("Connecting to Spotify…")
+            try:
+                token = spotify_oauth.refresh_access_token(client_id, refresh_token)
+            except spotify_oauth.OAuthError:
+                token = None
+            if token and token.get("access_token"):
+                # Spotify may rotate the refresh token; keep the newest.
+                if token.get("refresh_token"):
+                    self._config["spotify_refresh_token"] = token["refresh_token"]
+                    save_config(self._config)
+                self._load_spotify_library(token["access_token"])
+                return
+            # Stored token no longer valid — fall through to a fresh login.
+            self._config["spotify_refresh_token"] = None
+            save_config(self._config)
+
+        self._start_spotify_login(client_id)
+
+    def _start_spotify_login(self, client_id):
+        self.statusMsg.setText("Opening Spotify login in your browser…")
+        self.SpotifyBtn.setEnabled(False)
+        thread = SpotifyLoginThread(client_id)
+        thread.succeeded.connect(self._on_spotify_logged_in)
+        thread.failed.connect(self._on_spotify_login_failed)
+        self._active_threads.append(thread)
+        thread.finished.connect(lambda: self._cleanup_thread(thread))
+        thread.start()
+
+    @pyqtSlot(dict)
+    def _on_spotify_logged_in(self, token):
+        self.SpotifyBtn.setEnabled(True)
+        if token.get("refresh_token"):
+            self._config["spotify_refresh_token"] = token["refresh_token"]
+            save_config(self._config)
+        access_token = token.get("access_token")
+        if not access_token:
+            self.statusMsg.setText("Spotify login failed")
+            return
+        self.statusMsg.setText("Connected to Spotify")
+        self._load_spotify_library(access_token)
+
+    @pyqtSlot(str)
+    def _on_spotify_login_failed(self, message):
+        self.SpotifyBtn.setEnabled(True)
+        self.statusMsg.setText(message)
+        QMessageBox.warning(self, "Spotify login failed", message)
+
+    def _load_spotify_library(self, access_token):
+        self.statusMsg.setText("Loading your Spotify library…")
+        self.SpotifyBtn.setEnabled(False)
+        thread = SpotifyFetchThread(access_token)
+        thread.loaded.connect(self._on_spotify_library_loaded)
+        thread.failed.connect(self._on_spotify_library_failed)
+        self._active_threads.append(thread)
+        thread.finished.connect(lambda: self._cleanup_thread(thread))
+        thread.start()
+
+    @pyqtSlot(dict)
+    def _on_spotify_library_loaded(self, library):
+        self.SpotifyBtn.setEnabled(True)
+        counts = (
+            len(library.get("playlists", [])),
+            len(library.get("albums", [])),
+            len(library.get("liked", [])),
+        )
+        self.statusMsg.setText(
+            f"Spotify: {counts[0]} playlists, {counts[1]} albums, {counts[2]} liked"
+        )
+        dialog = SpotifyLibraryDialog(self, library, self._add_url_to_queue)
+        dialog.exec_()
+
+    @pyqtSlot(str)
+    def _on_spotify_library_failed(self, message):
+        self.SpotifyBtn.setEnabled(True)
+        self.statusMsg.setText(message)
+        QMessageBox.warning(self, "Spotify", f"Could not load your library:\n{message}")
 
     def _enqueue_current(self):
         """Validate + queue whatever is in the link field, then clear it.
