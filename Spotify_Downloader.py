@@ -36,8 +36,9 @@ from PyQt5.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt5.QtGui import QCursor, QImage, QPixmap
+from PyQt5.QtGui import QCursor, QFont, QImage, QPixmap
 from PyQt5.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QDialog,
@@ -46,6 +47,8 @@ from PyQt5.QtWidgets import (
     QFormLayout,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
+    QLabel,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -174,6 +177,103 @@ def save_config(config: dict) -> None:
             json.dump(config, f, indent=2)
     except OSError as exc:
         print(f"[*] Could not save config: {exc}")
+
+
+def parse_spotify_links(text: str) -> list[str]:
+    """Split a pasted blob into candidate link tokens.
+
+    Spotify URLs and URIs contain no whitespace or commas, so splitting on
+    those cleanly separates several links pasted at once regardless of whether
+    the user used newlines, tabs, commas, or spaces between them. Per-token
+    validation is left to DownloadQueue.add.
+    """
+    return [token for token in re.split(r"[,\s]+", text.strip()) if token]
+
+
+class QueueItem:
+    """One entry in the download queue.
+
+    `label` starts as a provisional placeholder ("Loading playlist…") and is
+    replaced once MetadataResolveThread fetches the real name + track count, so
+    the queue list reads like "My Mix · 42 songs" or "Song Title - Artist"
+    instead of a raw Spotify id.
+    """
+
+    def __init__(self, url: str, kind: str, spotify_id: str) -> None:
+        self.url = url
+        self.kind = kind
+        self.spotify_id = spotify_id
+        self.label = f"Loading {kind}…"
+        self.resolved = False
+
+
+class DownloadQueue:
+    """Ordered, de-duplicated queue of Spotify URLs awaiting download.
+
+    Deliberately UI-independent (no Qt) so the queue rules — validation,
+    de-duplication, FIFO ordering — can be unit-tested without spinning up a
+    QApplication. MainWindow owns one of these and mirrors it into a list
+    widget; the widget is just a view, this object is the source of truth.
+
+    Items are QueueItem objects, but add()/items()/pop_next() keep their
+    URL-string contract so the download path (and tests) stay unchanged; the
+    richer entries() accessor feeds the list widget its display labels.
+
+    add() validates each URL with detect_spotify_url_type and rejects anything
+    that isn't a Spotify track/playlist/album, and silently refuses an exact
+    duplicate that is already queued.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[QueueItem] = []
+
+    def add(self, url: str) -> tuple[bool, str]:
+        """Append a URL. Returns (added, human-readable message)."""
+        url = (url or "").strip()
+        if not url:
+            return False, "Please enter a Spotify URL"
+        try:
+            url_type, spotify_id = detect_spotify_url_type(url)
+        except ValueError as exc:
+            return False, str(exc)
+        if any(item.url == url for item in self._items):
+            return False, "Already in queue"
+        self._items.append(QueueItem(url, url_type, spotify_id))
+        return True, f"Added {url_type} to queue"
+
+    def pop_next(self) -> str | None:
+        """Remove and return the next URL, or None when the queue is empty."""
+        if not self._items:
+            return None
+        return self._items.pop(0).url
+
+    def set_resolved(self, url: str, label: str) -> bool:
+        """Replace a queued item's display label once its metadata is known."""
+        for item in self._items:
+            if item.url == url:
+                item.label = label
+                item.resolved = True
+                return True
+        return False
+
+    def remove(self, index: int) -> None:
+        """Drop the item at `index`; out-of-range indices are a no-op."""
+        if 0 <= index < len(self._items):
+            del self._items[index]
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def entries(self) -> list[QueueItem]:
+        """Return a copy of the pending items (for the list widget view)."""
+        return list(self._items)
+
+    def items(self) -> list[str]:
+        """Return a copy of the pending URLs in order."""
+        return [item.url for item in self._items]
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 class MusicScraper(QThread):
@@ -884,6 +984,44 @@ class ScraperThread(QThread):
             self.progress_update.emit(f"{e}")
 
 
+class MetadataResolveThread(QThread):
+    """Resolve a queued URL's display name + track count off the UI thread.
+
+    Adding a link to the queue should immediately show what it is — a playlist
+    name with its song count, or a track's title/artist — rather than a raw id.
+    That requires a network call (the same embed endpoints the download uses),
+    so it runs here instead of blocking the UI. On any failure it emits a
+    type+id fallback label so the queue row is never left stuck on "Loading…".
+    """
+
+    resolved = pyqtSignal(str, str, str, int)  # url, kind, display_name, track_count
+    failed = pyqtSignal(str, str)  # url, fallback_label
+
+    def __init__(self, url: str):
+        super().__init__()
+        self.url = url
+
+    def run(self):
+        try:
+            kind, spotify_id = detect_spotify_url_type(self.url)
+        except ValueError:
+            self.failed.emit(self.url, self.url)
+            return
+        try:
+            client = PlaylistClient()
+            if kind in ("playlist", "album"):
+                meta = client.get_playlist_metadata(spotify_id, content_type=kind)
+                name = meta.name or kind.capitalize()
+                self.resolved.emit(self.url, kind, name, meta.track_count or 0)
+            else:
+                track = client.get_track(spotify_id)
+                title = f"{track.title} - {track.artists}".strip(" -")
+                self.resolved.emit(self.url, kind, title or "Track", 1)
+        except Exception:
+            short = spotify_id if len(spotify_id) <= 16 else spotify_id[:16] + "…"
+            self.failed.emit(self.url, f"{kind.capitalize()} · {short}")
+
+
 def _fetch_cover_bytes(url: str) -> bytes | None:
     """Download cover image bytes, returning None on any failure."""
     if not url:
@@ -1131,11 +1269,28 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._active_threads = []  # Keep references to running threads to prevent GC crashes
         self._is_downloading = False  # Track download state for stop button
         self._cancel_event = threading.Event()  # Event for cooperative thread cancellation
+        # Link queue: paste several Spotify URLs and Sunnify works through them
+        # one at a time. _stop_requested distinguishes a user-initiated stop
+        # (drain + halt the queue) from a normal between-items handoff.
+        self._queue = DownloadQueue()
+        self._stop_requested = False
+        self._batch_count = 0  # items processed in the current queue run
+        self._resolve_pending: list[str] = []  # URLs awaiting metadata resolution
+        self._resolving = False  # a MetadataResolveThread is currently running
 
         self.SONGINFORMATION.setGraphicsEffect(
             QGraphicsDropShadowEffect(blurRadius=25, xOffset=2, yOffset=2)
         )
-        self.PlaylistLink.returnPressed.connect(self.on_returnButton)
+        self._build_queue_ui()
+        # Everything flows through the queue: Enter (or "+ Add") only stages the
+        # link, it never starts a download. The Download button is what kicks off
+        # processing. Routing Enter to add (not to the button) also avoids the
+        # Enter key hitting the "Stop" action the button becomes mid-download.
+        self.PlaylistLink.returnPressed.connect(self._on_add_to_queue)
+        self.PlaylistLink.setToolTip(
+            "Paste one or more Spotify URLs (separated by spaces, commas, tabs, or "
+            "newlines) and press Enter or '+ Add' to queue them"
+        )
         self.DownloadBtn.clicked.connect(self.on_returnButton)
 
         self.showPreviewCheck.stateChanged.connect(self.show_preview)
@@ -1150,6 +1305,84 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # a permanently empty label.
         self.label_8.hide()
         self.AlbumText.hide()
+
+    def _build_queue_ui(self):
+        """Make the queue the centre of the left panel and add its widgets.
+
+        Everything is repositioned programmatically rather than in Template.py:
+        that file is generated by pyuic5 and warns that hand edits are
+        overwritten on regeneration, so the layout overrides live here. The new
+        top-to-bottom order in the fixed 750x500 window is:
+
+            URL field → [+ Add] [Download] → Download Queue list →
+            now-downloading name → counter → status → options → progress.
+        """
+        # --- Paste section: full-width field, then the two action buttons ---
+        self.PlaylistLink.setGeometry(20, 60, 280, 32)
+        self.AddToQueueBtn = QPushButton("+ Add", self.frame)
+        self.AddToQueueBtn.setGeometry(150, 96, 72, 28)
+        self.AddToQueueBtn.setFont(QFont("Arial", 10, QFont.Bold))
+        self.AddToQueueBtn.setToolTip("Add the URL above to the download queue")
+        self.AddToQueueBtn.clicked.connect(self._on_add_to_queue)
+        self.AddToQueueBtn.setStyleSheet(
+            "QPushButton {"
+            "  background-color: rgba(80, 140, 255, 210);"
+            "  color: white;"
+            "  border-radius: 5px;"
+            "  font-weight: bold;"
+            "}"
+            "QPushButton:hover { background-color: rgba(80, 140, 255, 255); }"
+            "QPushButton:pressed {"
+            "  padding-left: 1px;"
+            "  padding-top: 1px;"
+            "  background-color: rgba(60, 110, 215, 255);"
+            "}"
+        )
+        # Download sits immediately to the right of "+ Add". It starts working
+        # through the queue (and doubles as Stop while running).
+        self.DownloadBtn.setGeometry(228, 96, 72, 28)
+        self.DownloadBtn.setToolTip("Start downloading everything in the queue")
+
+        # --- Queue list, directly under the paste section ---
+        self.QueueHeader = QLabel("Download Queue", self.frame)
+        self.QueueHeader.setGeometry(20, 132, 280, 16)
+        header_font = QFont("Arial", 9)
+        header_font.setBold(True)
+        self.QueueHeader.setFont(header_font)
+
+        self.QueueList = QListWidget(self.frame)
+        self.QueueList.setGeometry(20, 150, 280, 104)
+        self.QueueList.setFont(QFont("Arial", 9))
+        # Pending items only — double-clicking one removes it. Selection is
+        # single-row; the list is purely a remove affordance, not a reorder UI.
+        self.QueueList.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.QueueList.itemDoubleClicked.connect(self._on_queue_remove)
+        self.QueueList.setToolTip("Double-click an item to remove it from the queue")
+        self.QueueList.setStyleSheet(
+            "QListWidget {"
+            "  background-color: rgba(255, 255, 255, 160);"
+            "  border: 1px solid rgba(0, 0, 0, 40);"
+            "  border-radius: 5px;"
+            "  color: rgb(0, 0, 0);"
+            "}"
+            "QListWidget::item:selected {"
+            "  background-color: rgba(30, 215, 96, 200);"
+            "  color: white;"
+            "}"
+        )
+
+        # --- Re-flow the remaining widgets below the queue ---
+        # AlbumName shows the active playlist; MainSongName the active song.
+        self.AlbumName.setGeometry(20, 258, 280, 20)
+        self.MainSongName.setGeometry(20, 280, 280, 30)
+        self.MainSongName.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        # The status/counter/options rows live in their layout-holder widgets.
+        self.horizontalLayoutWidget_4.setGeometry(20, 312, 280, 24)  # counter
+        self.horizontalLayoutWidget_3.setGeometry(20, 338, 280, 24)  # status
+        self.horizontalLayoutWidget_5.setGeometry(20, 368, 280, 27)  # options
+        # "Spotify Song Name :" was a static placeholder that never updated and
+        # only duplicates what the queue + now-downloading name already show.
+        self.PlaylistMsg_2.hide()
 
     def _get_default_download_path(self):
         """Get a sensible default download path that's writable."""
@@ -1228,16 +1461,132 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             save_config(self._config)
             self.statusMsg.setText("Settings saved")
 
+    def _on_add_to_queue(self):
+        """Enter / "+ Add": stage the URL in the queue. Never starts a download.
+
+        Adding is intentionally decoupled from starting — the Download button is
+        the one trigger that begins processing. This lets the user build up a
+        queue (or keep pasting links mid-download) without anything kicking off
+        until they're ready.
+        """
+        self._enqueue_current()
+
+    def _enqueue_current(self):
+        """Validate + queue whatever is in the link field, then clear it.
+
+        Supports pasting several links at once separated by newlines, tabs,
+        commas, or spaces — each is validated and added independently. On
+        success, kicks off an async metadata fetch per added link so the queued
+        rows show playlist name + song count (or track title) instead of a raw
+        id.
+        """
+        text = self.PlaylistLink.text().strip()
+        if not text:
+            return
+
+        tokens = parse_spotify_links(text)
+        added_count = 0
+        last_message = ""
+        for token in tokens:
+            ok, message = self._queue.add(token)
+            last_message = message
+            if ok:
+                added_count += 1
+                self._resolve_metadata(token)
+
+        if added_count:
+            self.PlaylistLink.clear()
+            self._refresh_queue_widget()
+
+        total = len(tokens)
+        if added_count == 1 and total == 1:
+            self.statusMsg.setText(last_message)  # e.g. "Added playlist to queue"
+        elif added_count and added_count < total:
+            self.statusMsg.setText(
+                f"Added {added_count} of {total} links ({total - added_count} skipped)"
+            )
+        elif added_count > 1:
+            self.statusMsg.setText(f"Added {added_count} links to queue")
+        elif added_count == 0:
+            # Nothing valid — surface the last reason (invalid URL / duplicate).
+            self.statusMsg.setText(last_message or "Please enter a Spotify URL")
+
+    def _resolve_metadata(self, url):
+        """Queue a URL for metadata resolution, resolving one at a time.
+
+        Serialized on purpose: a paste of many links would otherwise fire one
+        network request per link simultaneously and risk tripping Spotify's
+        embed-endpoint rate limit. Rows fill in progressively as each resolves.
+        """
+        self._resolve_pending.append(url)
+        self._pump_resolve()
+
+    def _pump_resolve(self):
+        """Start the next metadata fetch if one isn't already running."""
+        if self._resolving or not self._resolve_pending:
+            return
+        url = self._resolve_pending.pop(0)
+        self._resolving = True
+        thread = MetadataResolveThread(url)
+        thread.resolved.connect(self._on_metadata_resolved)
+        thread.failed.connect(self._on_metadata_failed)
+        self._active_threads.append(thread)
+
+        def _done():
+            self._cleanup_thread(thread)
+            self._resolving = False
+            self._pump_resolve()
+
+        thread.finished.connect(_done)
+        thread.start()
+
+    @pyqtSlot(str, str, str, int)
+    def _on_metadata_resolved(self, url, kind, name, count):
+        """Replace a queued row's placeholder with the resolved name + count."""
+        if kind in ("playlist", "album"):
+            songs = "song" if count == 1 else "songs"
+            label = f"{name} · {count} {songs}" if count else name
+        else:
+            label = name
+        if self._queue.set_resolved(url, label):
+            self._refresh_queue_widget()
+
+    @pyqtSlot(str, str)
+    def _on_metadata_failed(self, url, fallback):
+        """Metadata fetch failed: show a type+id fallback instead of 'Loading…'."""
+        if self._queue.set_resolved(url, fallback):
+            self._refresh_queue_widget()
+
+    def _refresh_queue_widget(self):
+        """Mirror the DownloadQueue model into the list widget + header count."""
+        self.QueueList.clear()
+        for item in self._queue.entries():
+            self.QueueList.addItem(item.label)
+        count = len(self._queue)
+        self.QueueHeader.setText(f"Download Queue ({count})" if count else "Download Queue")
+
+    def _on_queue_remove(self, item):
+        """Double-click handler: drop the clicked row from the pending queue."""
+        self._queue.remove(self.QueueList.row(item))
+        self._refresh_queue_widget()
+
     @pyqtSlot()
     def on_returnButton(self):
-        # If already downloading, stop the download
+        # The Download button doubles as Stop while a download is running.
         if self._is_downloading:
             self._stop_download()
             return
+        self._enqueue_current()
+        self._start_queue()
 
-        spotify_url = self.PlaylistLink.text().strip()
-        if not spotify_url:
-            self.statusMsg.setText("Please enter a Spotify URL")
+    def _start_queue(self):
+        """Begin working through the queue, prompting for a folder once.
+
+        Folder validation lives here (not in _start_download) so the user is
+        asked at most once per run, not before every queued item.
+        """
+        if not len(self._queue):
+            self.statusMsg.setText("Queue is empty - paste a Spotify URL")
             return
 
         # ALWAYS prompt for download location on first download
@@ -1258,49 +1607,69 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             if not self._prompt_download_location():
                 return
 
+        self._stop_requested = False
+        self._batch_count = 0
+        self._start_next_in_queue()
+
+    def _start_next_in_queue(self):
+        """Pop the next queued URL and kick off its download thread."""
+        url = self._queue.pop_next()
+        self._refresh_queue_widget()
+        if url is None:
+            return
+        self._batch_count += 1
+
+        # Reset cancel event and set downloading state
+        self._cancel_event = threading.Event()
+        self._is_downloading = True
+        self.DownloadBtn.setText("Stop")
+
         try:
-            # Validate URL type
-            url_type, _ = detect_spotify_url_type(spotify_url)
-            self.statusMsg.setText(f"Detected: {url_type}")
-
-            # Reset cancel event and set downloading state
-            self._cancel_event = threading.Event()
-            self._is_downloading = True
-            self.DownloadBtn.setText("Stop")
-
-            self.scraper_thread = ScraperThread(
-                spotify_url,
-                self.download_path,
-                cancel_event=self._cancel_event,
-                audio_format=self._config.get("format", "mp3"),
-                audio_quality=self._config.get("quality", "192"),
-            )
-            self.scraper_thread.progress_update.connect(self.update_progress)
-            self.scraper_thread.finished.connect(self.thread_finished)
-            self.scraper_thread.scraper.song_Album.connect(self.update_AlbumName)
-            self.scraper_thread.scraper.song_meta.connect(self.update_song_META)
-            self.scraper_thread.scraper.add_song_meta.connect(self.add_song_META)
-            self.scraper_thread.scraper.dlprogress_signal.connect(self.update_song_progress)
-            self.scraper_thread.scraper.Resetprogress_signal.connect(self.Reset_song_progress)
-            self.scraper_thread.scraper.PlaylistCompleted.connect(
-                lambda x: self.statusMsg.setText(x)
-            )
-            self.scraper_thread.scraper.error_signal.connect(lambda x: self.statusMsg.setText(x))
-
-            # Connect the count_updated signal to the update_counter slot
-            self.scraper_thread.scraper.count_updated.connect(self.update_counter)
-
-            self.scraper_thread.start()
-
+            url_type, _ = detect_spotify_url_type(url)
+            remaining = len(self._queue)
+            suffix = f" ({remaining} more queued)" if remaining else ""
+            self.statusMsg.setText(f"Detected: {url_type}{suffix}")
         except ValueError as e:
+            # A malformed URL slipped through (queue validates on add, so this
+            # is defensive): skip it and move on to the next item.
             self.statusMsg.setText(str(e))
-            self._is_downloading = False
-            self.DownloadBtn.setText("Download")
+            if len(self._queue):
+                self._start_next_in_queue()
+            else:
+                self._reset_idle()
+            return
+
+        self.scraper_thread = ScraperThread(
+            url,
+            self.download_path,
+            cancel_event=self._cancel_event,
+            audio_format=self._config.get("format", "mp3"),
+            audio_quality=self._config.get("quality", "192"),
+        )
+        self.scraper_thread.progress_update.connect(self.update_progress)
+        self.scraper_thread.finished.connect(self.thread_finished)
+        self.scraper_thread.scraper.song_Album.connect(self.update_AlbumName)
+        self.scraper_thread.scraper.song_meta.connect(self.update_song_META)
+        self.scraper_thread.scraper.add_song_meta.connect(self.add_song_META)
+        self.scraper_thread.scraper.dlprogress_signal.connect(self.update_song_progress)
+        self.scraper_thread.scraper.Resetprogress_signal.connect(self.Reset_song_progress)
+        self.scraper_thread.scraper.PlaylistCompleted.connect(lambda x: self.statusMsg.setText(x))
+        self.scraper_thread.scraper.error_signal.connect(lambda x: self.statusMsg.setText(x))
+
+        # Connect the count_updated signal to the update_counter slot
+        self.scraper_thread.scraper.count_updated.connect(self.update_counter)
+
+        self.scraper_thread.start()
 
     def _stop_download(self):
-        """Stop the current download gracefully using cooperative cancellation."""
+        """Stop the current download gracefully using cooperative cancellation.
+
+        Also marks the queue as stopped so thread_finished halts instead of
+        rolling on to the next queued link.
+        """
         self.statusMsg.setText("Stopping download...")
         self.DownloadBtn.setEnabled(False)
+        self._stop_requested = True
 
         # Signal cancellation via event (thread checks this periodically)
         self._cancel_event.set()
@@ -1310,12 +1679,37 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             # Thread will finish current track and exit; UI resets via thread_finished signal
 
     def thread_finished(self):
-        """Reset UI state when download thread finishes."""
-        self._is_downloading = False
-        self.DownloadBtn.setText("Download")
-        self.DownloadBtn.setEnabled(True)
+        """One queued item finished: advance to the next, or go idle.
+
+        Between items _is_downloading stays True so the button keeps reading
+        "Stop" and freshly pasted links keep queueing. We only fully reset once
+        the queue drains or the user requested a stop.
+        """
         if hasattr(self, "scraper_thread"):
             self.scraper_thread.deleteLater()  # Clean up the thread properly
+
+        if not self._stop_requested and len(self._queue):
+            self._start_next_in_queue()
+            return
+
+        if self._stop_requested:
+            # User stopped: discard whatever was still queued.
+            self._queue.clear()
+            self._refresh_queue_widget()
+            self.statusMsg.setText("Stopped")
+        elif self._batch_count > 1:
+            # Finished a multi-link batch — replace the last item's per-playlist
+            # message with a batch-level one. A single-link run keeps its
+            # original "Download Complete!" message untouched.
+            self.statusMsg.setText(f"Queue complete - {self._batch_count} links done")
+        self._reset_idle()
+
+    def _reset_idle(self):
+        """Return the UI to its not-downloading resting state."""
+        self._is_downloading = False
+        self._stop_requested = False
+        self.DownloadBtn.setText("Download")
+        self.DownloadBtn.setEnabled(True)
 
     def update_progress(self, message):
         self.statusMsg.setText(message)

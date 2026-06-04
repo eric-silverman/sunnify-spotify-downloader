@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **download queue** (desktop). everything now flows through a queue instead of one link per run. the left panel leads with the URL field, a **"+ Add"** button beside **Download**, and a **"Download Queue"** list directly beneath. paste **one link or many at once** — separated by newlines, tabs, commas, or spaces — and each is validated and queued independently (`parse_spotify_links`). every queued item resolves its real name in the background and shows it (`Today's Top Hits · 50 songs`, or `Song Title - Artist` for a track) rather than a raw id; resolution is serialized to stay under spotify's embed rate limit. adding (Enter or "+ Add") only stages links — **Download** is the single trigger that starts working through the queue, one item at a time (each playlist already saturates 4 parallel track workers, so sequential avoids multiplying spotify/youtube rate-limit pressure). double-click a queued item to remove it; the Download button doubles as Stop and halts the whole queue (discarding pending links); the folder prompt happens once per run. queue logic lives in UI-independent `DownloadQueue` / `QueueItem` classes with unit tests for validation, de-duplication, FIFO ordering, removal, label resolution, and multi-link parsing.
+
 ## [2.0.7] - 2026-05-26
 
 ### Added
